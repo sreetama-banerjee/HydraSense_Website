@@ -16,6 +16,7 @@
   <div class="logo">Hydra<b>Sense</b><span class="tagline">Test karo, Samjho, Batao</span></div>
   <nav id="nav">
     <button data-view="map" class="on">Map</button>
+    <button data-view="modules">Modules</button>
     <button data-view="history">History</button>
     <button data-view="compare">Compare</button>
     <button data-view="alerts">Alerts <span id="alertBadge"></span></button>
@@ -23,9 +24,11 @@
     <button data-view="qr">QR</button>
   </nav>
   <div class="hdr-r">
+    <select id="devSel" title="Show readings of one module or of all modules"><option value="all">All modules</option></select>
     <span class="seg" id="modeSeg" title="Static = sensor box used by hand. Dynamic = sensor box on the boat."><button data-mode="static">Static</button><button data-mode="dynamic">Dynamic</button></span>
     <label title="Show measurements entered manually for testing"><input type="checkbox" id="showTest"> show test data</label>
     <span><span class="dot" id="statusDot"></span><span id="statusText">connecting...</span></span>
+    <span id="userBox"></span>
   </div>
 </header>
 
@@ -37,6 +40,10 @@
       <div class="mapwrap"><div id="map"></div><div class="legend" id="legend"></div></div>
       <aside id="panel"></aside>
     </div>
+  </section>
+
+  <section class="view" id="view-modules">
+    <div id="modBody"></div>
   </section>
 
   <section class="view" id="view-history">
@@ -66,11 +73,12 @@
 
   <section class="view" id="view-qr">
     <div class="card" style="text-align:center">
-      <h3>Scan to open HydraSense</h3>
+      <div class="row noprint" style="justify-content:center"><select id="qrDev"></select></div>
+      <h3 id="qrTitle">Scan to open HydraSense</h3>
       <div class="qrbox" id="qrSvg"></div>
       <p id="qrUrl" class="small" style="word-break:break-all"></p>
       <button class="b noprint" onclick="window.print()">Print this QR</button>
-      <p class="small noprint">One QR for everyone: it opens this website, where all measured spots are shown on the map.</p>
+      <p class="small noprint">Pick a module to print its own QR: it opens the website with that module selected. The whole-website QR shows every module.</p>
     </div>
   </section>
 
