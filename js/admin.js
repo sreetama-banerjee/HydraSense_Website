@@ -43,13 +43,13 @@ async function refresh() {
   state.settings = s.val() || {};
   state.measurements = [];
   m.forEach(c => { const v = c.val(); if (v && isFinite(v.lat)) state.measurements.push({ id: c.key, ...v }); });
-  renderDevices(); renderSpots(); renderKitPick(); watchBoats();
+  renderDevices(); renderSpots(); renderKitPick(); watchBoats(); watchOwners();
   $('#ecf').value = state.settings.ecFactor || '';
 }
 
 function renderDevices() {
   const ids = Object.keys(state.devices);
-  $('#devList').innerHTML = ids.length ? `<table>${ids.map(id => { const d = state.devices[id]; return `<tr><td><b>${esc(id)}</b></td><td>${esc(d.name)}</td>
+  $('#devList').innerHTML = ids.length ? `<table>${ids.map(id => { const d = state.devices[id]; return `<tr><td><b>${esc(id)}</b></td><td>${esc(d.name)}<div class="small">${Object.values(d.owners || {}).map(o => esc(o.name)).join(', ') || 'no owner'}</div></td>
     <td><select data-model="${esc(id)}">${Object.keys(MODELS).map(k => `<option value="${k}" ${(d.model || 'lite') === k ? 'selected' : ''}>${MODELS[k].name}</option>`).join('')}</select></td>
     <td><label><input type="checkbox" data-boat="${esc(id)}" ${d.boat ? 'checked' : ''}> boat</label></td></tr>`; }).join('')}</table>` : 'No devices yet.';
   $('#devList').querySelectorAll('[data-model]').forEach(e => e.onchange = () => dbM.set(R(`devices/${e.dataset.model}/model`), e.value).then(refresh).catch(x => alert('Could not save: ' + x.message)));
@@ -75,7 +75,7 @@ function renderSpots() {
 /* ---------------------------------------------------------------- test-kit result */
 function renderKitPick() {
   const list = [...state.measurements].sort((a, b) => b.ts - a.ts).slice(0, 60);
-  $('#kitM').innerHTML = list.map(m => `<option value="${esc(m.id)}">${esc(new Date(m.ts * 1000).toLocaleString())} · ${esc(m.device)} · pH ${Number(m.ph).toFixed(1)}, TDS ${Math.round(m.tds)}${m.kit ? ' · has kit result' : ''}${m.test ? ' · TEST' : ''}</option>`).join('') || '<option value="">No measurements yet</option>';
+  $('#kitM').innerHTML = list.map(m => `<option value="${esc(m.id)}">${esc(new Date(m.ts * 1000).toLocaleString())} · ${esc(m.device)} · pH ${m.ph != null ? Number(m.ph).toFixed(1) : m.phMan ? Number(m.phMan.v).toFixed(1) + ' (meter)' : 'pending'}, TDS ${Math.round(m.tds)}${m.kit ? ' · has kit result' : ''}${m.test ? ' · TEST' : ''}</option>`).join('') || '<option value="">No measurements yet</option>';
 }
 $('#saveKit').onclick = async () => {
   const id = $('#kitM').value; if (!id) return say('#kitMsg', 'Choose a measurement first.', false);
@@ -117,6 +117,36 @@ function renderBoats(boats) {
   q('[data-me]').forEach(e => e.onclick = () => act(async () => { await stop(e.dataset.me); await dbM.set(R(`boats/${e.dataset.me}/driver`), { uid: auth.currentUser.uid, name: auth.currentUser.displayName || 'Admin', since: dbM.serverTimestamp() }); }));
   q('[data-allow]').forEach(e => e.onclick = () => act(async () => { const [id, uid] = e.dataset.allow.split('|'), r = (boats[id].requests || {})[uid] || {}; await stop(id); await dbM.set(R(`boats/${id}/driver`), { uid, name: String(r.name || 'Driver').slice(0, 60), since: dbM.serverTimestamp() }); await dbM.remove(R(`boats/${id}/requests/${uid}`)); }));
   q('[data-deny]').forEach(e => e.onclick = () => act(() => { const [id, uid] = e.dataset.deny.split('|'); return dbM.remove(R(`boats/${id}/requests/${uid}`)); }));
+}
+
+/* ---------------------------------------------------------------- module owners */
+let ownersWatched = false;
+function watchOwners() {
+  if (ownersWatched) return renderOwners();
+  ownersWatched = true;
+  dbM.onValue(R('ownerReq'), s => { state.ownerReq = s.val() || {}; renderOwners(); }, e => { $('#ownAdmin').textContent = 'Could not read activation requests: ' + e.message + ' (publish the new database rules first)'; });
+}
+function renderOwners() {
+  const ids = Object.keys(state.devices).sort(), reqs = state.ownerReq || {};
+  if (!ids.length) { $('#ownAdmin').innerHTML = 'Add a device first (section 1).'; return; }
+  $('#ownAdmin').innerHTML = ids.map(id => {
+    const own = Object.entries(state.devices[id].owners || {}), rq = Object.entries(reqs[id] || {});
+    return `<div style="border:1px solid var(--line);border-radius:8px;padding:10px;margin-bottom:8px"><b style="font-size:14px;color:var(--tx)">${esc(id)}</b> <span class="small">${esc(state.devices[id].name || '')}</span>
+      <div style="margin-top:6px">Owners: ${own.length ? own.map(([uid, o]) => `<span class="row" style="display:inline-flex;margin:2px 8px 2px 0">${esc(o.name || uid)} <button class="b" data-unown="${esc(id)}|${esc(uid)}">Remove</button></span>`).join('') : 'none yet'}</div>
+      <div style="margin-top:6px">${rq.length ? rq.map(([uid, r]) => `<div class="row" style="margin:4px 0"><span>Wants to activate: <b>${esc(r.name || '?')}</b> <span class="small">${esc(r.email || '')}</span></span><button class="b pri" data-own="${esc(id)}|${esc(uid)}">Approve</button><button class="b" data-noown="${esc(id)}|${esc(uid)}">Reject</button></div>`).join('') : '<span class="small">No activation requests.</span>'}</div></div>`;
+  }).join('');
+  const q = sel => $('#ownAdmin').querySelectorAll(sel), act = f => f().catch(e => alert('Failed: ' + e.message));
+  q('[data-own]').forEach(e => e.onclick = () => act(async () => {
+    const [id, uid] = e.dataset.own.split('|'), r = ((state.ownerReq || {})[id] || {})[uid] || {};
+    await dbM.set(R(`devices/${id}/owners/${uid}`), { name: String(r.name || 'Owner').slice(0, 60), t: Date.now() });
+    await dbM.remove(R(`ownerReq/${id}/${uid}`)); await refresh();
+  }));
+  q('[data-noown]').forEach(e => e.onclick = () => act(() => { const [id, uid] = e.dataset.noown.split('|'); return dbM.remove(R(`ownerReq/${id}/${uid}`)); }));
+  q('[data-unown]').forEach(e => e.onclick = () => act(async () => {
+    const [id, uid] = e.dataset.unown.split('|');
+    if (!confirm('Remove this owner? They will no longer be able to drive this unit or add pH.')) return;
+    await dbM.remove(R(`devices/${id}/owners/${uid}`)); await refresh();
+  }));
 }
 
 /* ---------------------------------------------------------------- add device */
@@ -173,7 +203,8 @@ $('#saveM').onclick = async () => {
   const m = { device: 'MANUAL', lat: num('#mLat'), lon: num('#mLon'), ph: num('#mPh'), tds: num('#mTds'), temp: num('#mTemp'), turb: num('#mTurb') };
   const t = $('#mTime').value ? new Date($('#mTime').value) : new Date();
   m.ts = Math.floor(Math.min(t.getTime(), Date.now()) / 1000);
-  for (const k of ['lat', 'lon', 'ph', 'tds', 'temp', 'turb']) if (!isFinite(m[k])) return say('#mMsg', `Please fill ${k}.`, false);
+  if (!isFinite(m.ph)) delete m.ph;   // pH can be added later from a pH meter
+  for (const k of ['lat', 'lon', 'tds', 'temp', 'turb']) if (!isFinite(m[k])) return say('#mMsg', `Please fill ${k}.`, false);
   if (m.ph < 0 || m.ph > 14 || m.tds < 0 || m.turb < 0 || m.temp < -5 || m.temp > 70) return say('#mMsg', 'A value is outside the allowed range.', false);
   const ec = num('#mEc'); if (isFinite(ec) && ec >= 0 && ec <= 20000) m.ec = ec;
   const dox = num('#mDo'); if (isFinite(dox) && dox >= 0 && dox <= 30) m.do = dox;

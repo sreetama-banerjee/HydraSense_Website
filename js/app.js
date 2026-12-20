@@ -1,5 +1,5 @@
 import * as L from './logic.js';
-import { connect, isDemo, boat } from './data.js';
+import { connect, isDemo, boat, account } from './data.js';
 import { SPOT_RADIUS_M, ADMIN_EMAIL } from './firebase-config.js';
 
 const $ = s => document.querySelector(s);
@@ -10,7 +10,9 @@ const store = {
   set(k, v) { try { localStorage.setItem('hs_' + k, JSON.stringify(v)); } catch (e) { /* private mode: keep in memory only */ } },
 };
 
-const st = { all: [], devices: {}, settings: {}, showTest: false, spots: [], alerts: [], selected: null, view: 'map', mapReady: false, fitted: false,
+const urlDevice = new URLSearchParams(location.search).get('device');
+const st = { all: [], devices: {}, settings: {}, showTest: false, spots: [], allSpots: [], alerts: [], selected: null, view: 'map', mapReady: false, fitted: false,
+  device: urlDevice || 'all', deviceChosen: !!urlDevice, user: null, module: null, ownerReq: {}, ownerUnsub: {},
   status: { text: 'connecting...', ok: null }, mode: store.get('mode', 'static'), lang: store.get('lang', 'en'), types: store.get('types', {}), kits: store.get('kits', {}) };
 let map, markerLayer, boatLayer;
 const charts = {};
@@ -19,15 +21,44 @@ const tr = pair => pair[st.lang === 'hi' ? 1 : 0];
 /* ---------------------------------------------------------------- state */
 const modelOf = m => (m.device === 'MANUAL' ? 'commercial' : (st.devices[m.device] && st.devices[m.device].model) || 'lite');
 const optsFor = m => ({ model: modelOf(m), ecFactor: Number(st.settings.ecFactor) || 0, kitLocal: st.kits[m.id] });
-const Q = m => L.quick(m, optsFor(m));
+const PENDING = { valid: false, pending: true, wqi: null, label: 'pH pending', key: 'pending', color: '#6b7f90', bestUse: ['Add pH to see the result', 'नतीजे के लिए pH डालें'] };
+const Q = m => (m.phPending ? PENDING : L.quick(m, optsFor(m)));
+const phTxt = m => (m.phPending ? '—' : m.ph.toFixed(2));
+
+/* ---------------------------------------------------------------- modules (devices) and owners */
+const devIds = () => Object.keys(st.devices).sort();
+const devName = id => (id === 'MANUAL' ? 'Manual entry' : (st.devices[id] && st.devices[id].name) || id);
+const devLabel = id => (id === 'MANUAL' ? 'Manual entry' : `${id}${st.devices[id] && st.devices[id].name ? ' · ' + st.devices[id].name : ''}`);
+const ownersOf = id => (st.devices[id] && st.devices[id].owners) || {};
+const isOwner = id => !!(st.user && ownersOf(id)[st.user.uid]);
+const isAdminUser = () => !!(st.user && st.user.email === ADMIN_EMAIL);
+const canEditPh = m => isAdminUser() || isOwner(m.device);
+const myDevices = () => devIds().filter(isOwner);
+const DEV_COLORS = ['#2bb3d6', '#e377c2', '#ffbf47', '#9b8cff', '#7fdc6c', '#ff7f50', '#4dd0b0', '#d0d7de'];
+const devColor = id => { const i = devIds().indexOf(id); return i < 0 ? '#d0d7de' : DEV_COLORS[i % DEV_COLORS.length]; };
+function pickDevice(id) {
+  st.device = id && (id === 'all' || st.devices[id] || id === 'MANUAL') ? id : 'all'; st.deviceChosen = true;
+  st.fitted = false; st.selected = null;
+  const u = new URL(location.href); if (st.device === 'all') u.searchParams.delete('device'); else u.searchParams.set('device', st.device);
+  history.replaceState(null, '', u);
+  recompute();
+}
 
 function recompute() {
   const list = st.showTest ? st.all : st.all.filter(m => !m.test);
-  st.spots = L.clusterSpots(list, SPOT_RADIUS_M);
-  st.spots.sort((a, b) => a.items[0].ts - b.items[0].ts);
+  st.allSpots = L.clusterSpots(list, SPOT_RADIUS_M);
+  st.allSpots.sort((a, b) => a.items[0].ts - b.items[0].ts);
   const names = (st.settings && st.settings.spotNames) || {};
-  st.spots.forEach((s, i) => { s.n = i + 1; s.name = names[s.id] || `Spot ${i + 1}`; });
-  st.alerts = st.spots.flatMap(s => L.alertsForSpot(s, { optsFor }).map(a => ({ ...a, spotName: s.name }))).sort((a, b) => b.ts - a.ts);
+  st.allSpots.forEach((s, i) => { s.n = i + 1; s.name = names[s.id] || `Spot ${i + 1}`; });
+  // device selector: same spots and names, only this module's readings
+  st.spots = st.device === 'all' ? st.allSpots : st.allSpots.map(s => {
+    const items = s.items.filter(m => m.device === st.device);
+    if (!items.length) return null;
+    const latest = items[items.length - 1];
+    return { ...s, items, latest, lat: latest.lat, lon: latest.lon };
+  }).filter(Boolean);
+  st.alerts = st.spots.flatMap(s => L.alertsForSpot({ ...s, items: s.items.filter(m => !m.phPending) }, { optsFor }).map(a => ({ ...a, spotName: s.name }))).sort((a, b) => b.ts - a.ts);
+  renderDevSel();
   if (st.selected && !st.spots.some(s => s.id === st.selected)) st.selected = null;
   render();
 }
@@ -51,19 +82,26 @@ function initMap() {
   window.L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OpenStreetMap', maxZoom: 19 }).addTo(map);
   markerLayer = window.L.layerGroup().addTo(map);
   boatLayer = window.L.layerGroup().addTo(map);
-  $('#legend').innerHTML = '<div class="small" style="margin-bottom:3px">Drinking-water index</div>' + L.levels().map(c => `<div><i style="background:${c.color}"></i>${c.label}</div>`).join('') + '<div style="margin-top:4px" class="small">Faded = older than 14 days</div>';
   st.mapReady = true;
 }
 
+function drawLegend() {
+  const ids = [...new Set(st.spots.map(s => s.latest.device))].sort();
+  $('#legend').innerHTML = '<div class="small" style="margin-bottom:3px">Fill = drinking-water index</div>' + L.levels().map(c => `<div><i style="background:${c.color}"></i>${c.label}</div>`).join('') +
+    `<div><i style="background:${PENDING.color}"></i>pH pending</div><div style="margin-top:4px" class="small">Faded = older than 14 days</div>` +
+    (st.device === 'all' && ids.length > 1 ? '<div class="small" style="margin:6px 0 3px">Ring = module</div>' + ids.map(id => `<div><i style="background:transparent;border:3px solid ${devColor(id)}"></i>${esc(devLabel(id))}</div>`).join('') : '');
+}
 function drawMap() {
   if (!st.mapReady) return;
   markerLayer.clearLayers();
+  drawLegend();
   const now = Date.now() / 1000;
   for (const s of st.spots) {
     const m = s.latest, q = Q(m);
     const old = now - m.ts > 14 * 86400, sel = s.id === st.selected;
-    const mark = window.L.circleMarker([s.lat, s.lon], { radius: sel ? 16 : 12, color: sel ? '#fff' : '#0b1b2b', weight: sel ? 3 : 2, fillColor: q.color, fillOpacity: old ? 0.45 : 0.95 }).addTo(markerLayer);
-    mark.bindTooltip(`<b>${esc(s.name)}</b><br>${esc(q.label)}${q.valid ? ` · WQI ${q.wqi}` : ''}<br>Best use: ${esc(q.bestUse[0])}<br>${L.timeAgo(m.ts)}`);
+    const ring = st.device === 'all' ? devColor(m.device) : '#0b1b2b';
+    const mark = window.L.circleMarker([s.lat, s.lon], { radius: sel ? 16 : 12, color: sel ? '#fff' : ring, weight: sel ? 4 : 3, fillColor: q.color, fillOpacity: old ? 0.45 : 0.95 }).addTo(markerLayer);
+    mark.bindTooltip(`<b>${esc(s.name)}</b><br>${esc(devLabel(m.device))}<br>${esc(q.label)}${q.valid ? ` · WQI ${q.wqi}` : ''}<br>Best use: ${esc(q.bestUse[0])}<br>${L.timeAgo(m.ts)}`);
     mark.on('click', () => { st.selected = s.id; render(); });
   }
   if (st.spots.length && !st.fitted) {
@@ -91,7 +129,7 @@ function readingRows(m, x) {
   const r = x.r, rows = [];
   const stat = (ok, warn) => (ok ? pill('ok', 'within limit') : warn ? pill('warning-bg', 'above acceptable') : pill('Not', 'beyond limit'));
   const row = (name, val, src, extra = '') => rows.push(`<tr><td>${name}</td><td><b>${val}</b></td><td>${srcTag(src)}</td><td>${extra}</td></tr>`);
-  row('pH', m.ph.toFixed(2), 'm', stat(m.ph >= 6.5 && m.ph <= 8.5, false));
+  row('pH', m.ph.toFixed(2) + (m.phSrc === 'k' ? ' <span class="small">(pH meter)</span>' : ''), m.phSrc === 'k' ? 'k' : 'm', stat(m.ph >= 6.5 && m.ph <= 8.5, false));
   row('Temperature', m.temp.toFixed(1) + ' °C', 'm');
   row('Turbidity', m.turb.toFixed(1) + ' NTU', 'm', stat(m.turb <= 1, m.turb <= 5));
   if (r.ec != null) row('Conductivity (EC)', Math.round(r.ec) + ' µS/cm', 'm');
@@ -111,13 +149,18 @@ function readingRows(m, x) {
 }
 
 function panelHTML(s) {
-  const m = s.latest, x = L.assess(m, optsFor(m));
-  const dev = st.devices[m.device] && st.devices[m.device].name ? st.devices[m.device].name : m.device;
+  const m = s.latest, x = m.phPending ? { valid: false, pending: true } : L.assess(m, optsFor(m));
+  const own = Object.values(ownersOf(m.device)).map(o => o.name).filter(Boolean);
+  const dev = `${devLabel(m.device)}${own.length ? ' (' + own.join(', ') + ')' : ''}${isOwner(m.device) ? ' · Mine' : ''}`;
   const head = `<div style="display:flex;justify-content:space-between;gap:8px;align-items:start">
       <div><div class="big" style="font-size:20px">${esc(s.name)}${m.test ? '<span class="tag-test">TEST</span>' : ''}${m.mode === 'dynamic' ? '<span class="tag-test" style="background:#1f6f8b">BOAT</span>' : ''}</div>
       <div class="small">Measured ${esc(when(m.ts))} (${L.timeAgo(m.ts)}) · ${esc(dev)} · ${L.MODELS[modelOf(m)].name}</div>
       <div class="small">${s.lat.toFixed(5)}, ${s.lon.toFixed(5)} · ${s.items.length} measurement${s.items.length > 1 ? 's' : ''} at this spot</div></div>
       <button class="b" id="closePanel">✕</button></div>`;
+  if (x.pending) return `<div class="card">${head}
+      <div class="banner" style="margin-top:10px"><b>pH pending.</b> This unit has no pH sensor. Measure the same water with the pH meter and add the value below to see the full result.</div>
+      <table class="rt"><tr><td>Temperature</td><td><b>${m.temp.toFixed(1)} °C</b></td><td>${srcTag('m')}</td></tr><tr><td>Turbidity</td><td><b>${m.turb.toFixed(1)} NTU</b></td><td>${srcTag('m')}</td></tr><tr><td>TDS</td><td><b>${Math.round(m.tds)} mg/L</b></td><td>${srcTag('m')}</td></tr></table></div>
+    ${phCard(m)}`;
   if (!x.valid) return `<div class="card">${head}<div class="banner err" style="margin-top:10px">This reading could not be analysed (a sensor value is missing or out of range).</div></div>`;
   const type = typeOf(s), u = x.a.uses, alerts = L.alertsForMeasurement(m, s.items.slice(0, -1), { optsFor });
   const advice = x.advice(type), fish = x.fish(type === 'pit'), kl = st.kits[m.id] || {};
@@ -148,6 +191,7 @@ function panelHTML(s) {
     <div class="small">${x.mining.parts.length ? 'Why: ' + x.mining.parts.map(esc).join(', ') : 'No acid, salt or turbidity signal in these readings.'}</div>
     <div class="disc">This only signals <b>suspected</b> mining pollution. Heavy metals are not measured. A High result means: get a lab test.</div></div>` : ''}
 
+  ${m.phSrc === 'k' ? phCard(m) : ''}
   <div class="card"><h3>Readings</h3>
     <div style="overflow:auto"><table class="rt">${readingRows(m, x)}</table></div>
     <details style="margin-top:8px" ${Object.keys(kl).length ? 'open' : ''}><summary>Add test-kit values ${srcTag('k')}</summary>
@@ -170,12 +214,35 @@ function panelHTML(s) {
     <div style="margin-top:8px"><button class="b" id="goHist">View history of this spot</button></div></div>`;
 }
 
+function phCard(m) {
+  const has = m.phSrc === 'k', can = canEditPh(m);
+  let body;
+  if (can) body = `<div class="row" style="margin:6px 0 0"><input type="number" id="phIn" min="0" max="14" step="0.01" placeholder="e.g. 7.20" value="${has ? m.ph : ''}" style="width:120px">
+      <button class="b pri" id="phSave">${has ? 'Update pH' : 'Save pH'}</button>${has ? '<button class="b" id="phDel">Remove</button>' : ''}</div><div class="msg small" id="phMsg"></div>`;
+  else if (!st.user) body = `<p class="small">Only the owner of ${esc(devLabel(m.device))} can add pH. <a href="#" id="phSign">Sign in</a></p>`;
+  else body = `<p class="small">Only the owner of ${esc(devLabel(m.device))} (or the admin) can add pH to its readings.</p>`;
+  return `<div class="card"><h3>pH from pH meter ${srcTag('k')}</h3>${has ? `<div>Saved value: <b>${m.ph.toFixed(2)}</b></div>` : ''}${body}
+    <div class="disc">Measure the same sample soon after the device reading. The value is saved to this reading for everyone and labelled “Manual test”.</div></div>`;
+}
+function wirePh(m) {
+  const el = $('#panel'), msg = t => { const e = el.querySelector('#phMsg'); if (e) e.textContent = t; };
+  const sv = el.querySelector('#phSave'); if (sv) sv.onclick = async () => {
+    const v = parseFloat(el.querySelector('#phIn').value);
+    if (!isFinite(v) || v < 0 || v > 14) return msg('Type a pH between 0 and 14.');
+    try { sv.disabled = true; await account.savePh(m.id, Math.round(v * 100) / 100, st.user); }
+    catch (e) { sv.disabled = false; msg('Could not save: ' + e.message); }
+  };
+  const dl = el.querySelector('#phDel'); if (dl) dl.onclick = async () => { if (!confirm('Remove the pH value from this reading?')) return; try { await account.clearPh(m.id); } catch (e) { msg('Could not remove: ' + e.message); } };
+  const si = el.querySelector('#phSign'); if (si) si.onclick = e => { e.preventDefault(); signIn(); };
+}
+
 function renderPanel() {
   const el = $('#panel');
   const s = st.selected && spotById(st.selected);
   if (s) {
     el.innerHTML = panelHTML(s);
     $('#closePanel').onclick = () => { st.selected = null; render(); };
+    wirePh(s.latest);
     const gh = $('#goHist'); if (gh) gh.onclick = () => { setView('history'); $('#histSpot').value = s.id; render(); };
     el.querySelectorAll('[data-type]').forEach(b => b.onclick = () => { st.types[s.id] = b.dataset.type; store.set('types', st.types); renderPanel(); });
     el.querySelectorAll('[data-lang]').forEach(b => b.onclick = () => { st.lang = b.dataset.lang; store.set('lang', st.lang); renderPanel(); });
@@ -189,16 +256,16 @@ function renderPanel() {
     return;
   }
   if (!st.spots.length) {
-    el.innerHTML = `<div class="card empty"><div style="font-size:18px;color:var(--tx);margin-bottom:6px">No measurements yet</div>
+    el.innerHTML = `<div class="card empty"><div style="font-size:18px;color:var(--tx);margin-bottom:6px">No measurements yet${st.device !== 'all' ? ' from ' + esc(devLabel(st.device)) : ''}</div>
       Switch on a HydraSense device and take a measurement. A node will appear on the map at the place where it was measured.
       ${st.all.some(m => m.test) && !st.showTest ? '<div style="margin-top:8px">Test data exists - tick “show test data” above to see it.</div>' : ''}</div>`;
     return;
   }
   const rows = [...st.spots].sort((a, b) => b.latest.ts - a.latest.ts).map(s => {
     const q = Q(s.latest);
-    return `<tr data-id="${esc(s.id)}" style="cursor:pointer"><td>${esc(s.name)}</td><td><span class="pill" style="background:${q.color}">${esc(q.label)}</span></td><td class="small">${esc(q.bestUse[0])}</td><td class="small">${L.timeAgo(s.latest.ts)}</td></tr>`;
+    return `<tr data-id="${esc(s.id)}" style="cursor:pointer"><td>${esc(s.name)}<div class="small"><i class="dv" style="border-color:${devColor(s.latest.device)}"></i>${esc(s.latest.device)}</div></td><td><span class="pill" style="background:${q.color}">${esc(q.label)}</span></td><td class="small">${esc(q.bestUse[0])}</td><td class="small">${L.timeAgo(s.latest.ts)}</td></tr>`;
   }).join('');
-  el.innerHTML = `<div class="card"><h3>Measured spots (${st.spots.length})</h3><table>${rows}</table>
+  el.innerHTML = `<div class="card"><h3>Measured spots (${st.spots.length})${st.device !== 'all' ? ' · ' + esc(devLabel(st.device)) : ''}</h3><table>${rows}</table>
     <div class="disc">Tap a marker or a row for full details. Spots within ${SPOT_RADIUS_M} m are grouped together.</div></div>`;
   el.querySelectorAll('tr[data-id]').forEach(r => r.onclick = () => { st.selected = r.dataset.id; render(); const s = spotById(st.selected); if (s && map) map.setView([s.lat, s.lon], Math.max(map.getZoom(), 15)); });
 }
@@ -219,20 +286,22 @@ function renderHistory() {
     <div class="card"><h3>pH</h3><canvas id="hP"></canvas></div>
     <div class="card"><h3>TDS (mg/L)</h3><canvas id="hT"></canvas></div>
     <div class="card"><h3>Turbidity (NTU) and temperature (°C)</h3><canvas id="hU"></canvas></div></div>
-    <div class="card"><h3>All measurements at ${esc(s.name)}</h3><div style="overflow:auto"><table><tr><th>Time</th><th>Device</th><th>pH</th><th>TDS</th><th>Temp</th><th>Turb</th><th>WQI</th><th>Level</th><th>Confidence</th></tr>
-    ${[...s.items].reverse().map(m => { const c = L.confidence(m), q = Q(m); return `<tr><td>${esc(when(m.ts))}${m.test ? '<span class="tag-test">TEST</span>' : ''}</td><td>${esc(m.device)}</td><td>${m.ph.toFixed(2)}</td><td>${q.valid ? Math.round(q.r.tds) : '-'}</td><td>${m.temp.toFixed(1)}</td><td>${m.turb.toFixed(1)}</td><td>${q.valid ? q.wqi : '-'}</td><td>${esc(q.label)}</td><td>${c.level}</td></tr>`; }).join('')}
+    <div class="card"><h3>All measurements at ${esc(s.name)}${st.device !== 'all' ? ' · ' + esc(devLabel(st.device)) : ''}</h3><div style="overflow:auto"><table><tr><th>Time</th><th>Device</th><th>pH</th><th>TDS</th><th>Temp</th><th>Turb</th><th>WQI</th><th>Level</th><th>Confidence</th></tr>
+    ${[...s.items].reverse().map(m => { const c = L.confidence(m), q = Q(m); return `<tr><td>${esc(when(m.ts))}${m.test ? '<span class="tag-test">TEST</span>' : ''}</td><td>${esc(devLabel(m.device))}</td><td>${phTxt(m)}${m.phSrc === 'k' ? '<span class="small"> (meter)</span>' : ''}</td><td>${q.valid ? Math.round(q.r.tds) : '-'}</td><td>${m.temp.toFixed(1)}</td><td>${m.turb.toFixed(1)}</td><td>${q.valid ? q.wqi : '-'}</td><td>${esc(q.label)}</td><td>${m.phPending ? '-' : c.level}</td></tr>`; }).join('')}
     </table></div></div>`;
   mk('hW', 'line', lb, [line('WQI', s.items.map(wq), '#2bb3d6')], { scales: { y: { min: 0, ticks: { color: '#8fa9bd' }, grid: { color: '#23415c' } } } });
-  mk('hP', 'line', lb, [line('pH', s.items.map(m => m.ph), '#91cf60')]);
+  mk('hP', 'line', lb, [line('pH', s.items.map(m => (m.phPending ? null : m.ph)), '#91cf60')]);
   mk('hT', 'line', lb, [line('TDS', s.items.map(m => { const q = Q(m); return q.valid ? Math.round(q.r.tds) : null; }), '#fdae61')]);
   mk('hU', 'line', lb, [line('Turbidity', s.items.map(m => m.turb), '#f46d43'), line('Temp', s.items.map(m => m.temp), '#b39ddb', 'y1')], { scales: { y1: { position: 'right', ticks: { color: '#8fa9bd' }, grid: { display: false } } } });
 }
 
-function downloadCsv(s) {
-  const rows = [['time_iso', 'device', 'mode', 'lat', 'lon', 'ph', 'ec_us_cm', 'tds_mg_l', 'tds_approx', 'temp_c', 'turb_ntu', 'orp_mv', 'do_mg_l', 'wqi', 'level', 'best_use', 'test']];
-  for (const m of s.items) { const q = Q(m), r = q.r || {}; rows.push([new Date(m.ts * 1000).toISOString(), m.device, m.mode || 'static', m.lat, m.lon, m.ph, m.ec ?? '', q.valid ? Math.round(r.tds) : m.tds, r.tdsApprox ? 1 : 0, m.temp, m.turb, m.orp ?? '', m.do ?? '', q.wqi ?? '', q.label, '"' + q.bestUse[0] + '"', m.test ? 1 : 0]); }
+const csvQ = v => '"' + String(v).replace(/"/g, '""') + '"';
+function downloadCsv(s, items = s.items, file = `hydrasense_${s.id}`) {
+  const rows = [['time_iso', 'device', 'device_name', 'spot', 'mode', 'lat', 'lon', 'ph', 'ph_source', 'ec_us_cm', 'tds_mg_l', 'tds_approx', 'temp_c', 'turb_ntu', 'orp_mv', 'do_mg_l', 'wqi', 'level', 'best_use', 'test']];
+  const spotOf = m => (s && s.name) || ((st.allSpots.find(x => x.items.includes(m)) || {}).name || '');
+  for (const m of items) { const q = Q(m), r = q.r || {}; rows.push([new Date(m.ts * 1000).toISOString(), m.device, csvQ(devName(m.device)), csvQ(spotOf(m)), m.mode || 'static', m.lat, m.lon, m.phPending ? '' : m.ph, m.phPending ? 'pending' : m.phSrc === 'k' ? 'ph_meter' : 'sensor', m.ec ?? '', q.valid ? Math.round(r.tds) : m.tds, r.tdsApprox ? 1 : 0, m.temp, m.turb, m.orp ?? '', m.do ?? '', q.wqi ?? '', csvQ(q.label), csvQ(q.bestUse[0]), m.test ? 1 : 0]); }
   const blob = new Blob([rows.map(r => r.join(',')).join('\n')], { type: 'text/csv' });
-  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `hydrasense_${s.id}.csv`; a.click();
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = file + '.csv'; a.click();
 }
 
 /* ---------------------------------------------------------------- compare */
@@ -245,7 +314,7 @@ function renderCompare() {
   mk('cmpChart', 'bar', ds.map(s => s.name), [{ label: 'WQI (lower is better)', data: qs.map(q => q.wqi), backgroundColor: qs.map(q => q.color) }],
     { plugins: { legend: { display: false } }, scales: { y: { min: 0, ticks: { color: '#8fa9bd' }, grid: { color: '#23415c' } } } });
   $('#cmpTable').innerHTML = ds.length ? `<div style="overflow:auto"><table><tr><th>Spot</th><th>Level</th><th>WQI</th><th>pH</th><th>TDS</th><th>Turb</th><th>°C</th><th>Best use</th></tr>` +
-    ds.map((s, i) => { const m = s.latest, q = qs[i]; return `<tr><td>${esc(s.name)}</td><td><span class="pill" style="background:${q.color}">${esc(q.label)}</span></td><td>${q.wqi ?? '-'}</td><td>${m.ph.toFixed(2)}</td><td>${q.valid ? Math.round(q.r.tds) : '-'}</td><td>${m.turb.toFixed(1)}</td><td>${m.temp.toFixed(1)}</td><td class="small">${esc(q.bestUse[0])}</td></tr>`; }).join('') + '</table></div>' : 'Select two or more spots.';
+    ds.map((s, i) => { const m = s.latest, q = qs[i]; return `<tr><td>${esc(s.name)}</td><td><span class="pill" style="background:${q.color}">${esc(q.label)}</span></td><td>${q.wqi ?? '-'}</td><td>${phTxt(m)}</td><td>${q.valid ? Math.round(q.r.tds) : '-'}</td><td>${m.turb.toFixed(1)}</td><td>${m.temp.toFixed(1)}</td><td class="small">${esc(q.bestUse[0])}</td></tr>`; }).join('') + '</table></div>' : 'Select two or more spots.';
 }
 
 /* ---------------------------------------------------------------- alerts */
@@ -260,7 +329,11 @@ function renderAlerts() {
 
 /* ---------------------------------------------------------------- QR */
 function renderQr() {
-  const url = location.href.split('#')[0].split('?')[0];
+  const qs = $('#qrDev'), keep = qs.value || (st.device !== 'all' ? st.device : '');
+  qs.innerHTML = '<option value="">Whole website (all modules)</option>' + devIds().map(id => `<option value="${esc(id)}">${esc(devLabel(id))}</option>`).join('');
+  qs.value = devIds().includes(keep) ? keep : '';
+  const base = location.href.split('#')[0].split('?')[0], url = base + (qs.value ? '?device=' + encodeURIComponent(qs.value) : '');
+  $('#qrTitle').textContent = qs.value ? `Scan to open ${devLabel(qs.value)}` : 'Scan to open HydraSense';
   try {
     const q = qrcode(0, 'M'); q.addData(url); q.make();
     $('#qrSvg').innerHTML = q.createSvgTag({ cellSize: 6, margin: 0, scalable: true });
@@ -275,7 +348,7 @@ const bt = { id: null, user: null, status: null, driver: null, offset: 0, reques
   seq: Date.now() % 1000000, vec: null, tail: 0, key: null, trail: [], unwatch: null, unreq: null, sentAt: 0, err: '', started: false, keys: new Set() };
 const boatIds = () => Object.keys(st.devices).filter(id => st.devices[id] && st.devices[id].boat);
 const online = () => !!bt.status && (Date.now() + bt.offset - (bt.status.seen || 0)) < 6000;
-const isDriver = () => !!(bt.user && bt.driver && bt.driver.uid === bt.user.uid);
+const isDriver = () => !!(bt.user && ((bt.driver && bt.driver.uid === bt.user.uid) || (bt.id && ownersOf(bt.id)[bt.user.uid])));
 const isAdmin = () => !!(bt.user && bt.user.email === ADMIN_EMAIL);
 
 function mix(x, y) {            // x: right +, y: forward +  ->  left / right motor in % (-100..100)
@@ -303,8 +376,8 @@ setInterval(() => {
 
 async function startBoat() {
   const ids = boatIds();
-  if (!bt.started) { bt.started = true; boat.onUser(u => { bt.user = u; watchReq(); renderBoat(true); }).catch(() => {}); }
-  const id = ids.includes(bt.id) ? bt.id : ids[0] || null;
+  const pref = ids.includes(st.device) ? st.device : ids.find(isOwner);
+  const id = ids.includes(bt.id) ? bt.id : pref || ids[0] || null;
   if (id !== bt.id || !bt.unwatch) {
     if (bt.unwatch) bt.unwatch(); bt.unwatch = null;
     bt.id = id; bt.status = null; bt.driver = null; bt.trail = []; bt.arm = false;
@@ -320,7 +393,7 @@ async function watchReq() {
 }
 function boatTick() {
   const s = bt.status;
-  if (s && bt.arm && s.estop) bt.arm = false;                 // physical emergency stop pressed on the boat
+  if (s && bt.arm && s.estop) { bt.arm = false; bt.vec = null; if (isDriver()) sendCmd(0, 0); }   // boat's own e-stop: disarm, so the boat can be re-armed later
   if (!isDriver()) { bt.arm = false; bt.vec = null; }
   if (s && isFinite(s.lat) && isFinite(s.lon) && (s.lat || s.lon)) {
     const p = bt.trail[bt.trail.length - 1];
@@ -340,7 +413,7 @@ function drawBoatOnMap() {
 function renderBoat(force) {
   if (st.view !== 'boat') return;
   const ids = boatIds(), role = !bt.id ? 'none' : !bt.user ? 'anon' : isDriver() ? 'driver' : 'viewer';
-  const key = [bt.id, role, bt.requested, bt.arm, bt.driver && bt.driver.uid, ids.length, isAdmin()].join('|');
+  const key = [bt.id, role, bt.requested, bt.arm, bt.driver && bt.driver.uid, ids.length, isAdmin(), Object.keys(ownersOf(bt.id)).join(',')].join('|');
   if (force || key !== bt.key) { bt.key = key; buildBoat(ids, role); }
   const set = (id, html) => { const e = document.getElementById(id); if (e && e.innerHTML !== html) e.innerHTML = html; };
   const s = bt.status, on = online();
@@ -364,12 +437,12 @@ function buildBoat(ids, role) {
   const sim = boat.sim ? '<div class="banner">Simulated boat (demo mode). No real motors are connected.</div>' : '';
   let h = '';
   if (role === 'none') h = '';
-  else if (role === 'anon') h = `<p>Anyone can watch. To drive the boat, sign in and ask the admin for control.</p><button class="b pri" id="bSign">Sign in with Google</button>`;
+  else if (role === 'anon') h = `<p>Anyone can watch. Owners of this unit can drive it after signing in; others can sign in and ask the admin for control.</p><button class="b pri" id="bSign">Sign in with Google</button>`;
   else if (role === 'viewer') h = `<p class="small">Signed in as ${esc(bt.user.name)} · <a href="#" id="bOut">sign out</a></p>
     ${bt.driver ? '<p>The boat is under someone else’s control right now.</p>' : ''}
     ${bt.requested ? '<p><b>Request sent.</b> Waiting for the admin to allow you.</p><button class="b" id="bCancel">Cancel request</button>' : '<button class="b pri" id="bReq">Request control</button>'}
     ${isAdmin() ? '<p class="small" style="margin-top:10px">You are the admin: allow a driver (or yourself) from the admin page. Emergency stop works for you at any time.</p><button class="estop" id="bStop">EMERGENCY STOP</button>' : ''}`;
-  else h = `<p class="small">You are the driver (${esc(bt.user.name)}) · <a href="#" id="bOut">sign out</a></p>
+  else h = `<p class="small">${ownersOf(bt.id)[bt.user.uid] ? 'This is your unit. You can drive it' : 'You are the driver'} (${esc(bt.user.name)}) · <a href="#" id="bOut">sign out</a></p>
     <div class="row"><button class="b ${bt.arm ? '' : 'pri'}" id="bArmBtn">${bt.arm ? 'Disarm motors' : 'Arm motors'}</button><button class="estop" id="bStop">EMERGENCY STOP</button></div>
     <div id="bAck" class="small" style="min-height:18px"></div>
     <div class="ctl ${bt.arm ? '' : 'off'}">
@@ -384,8 +457,8 @@ function buildBoat(ids, role) {
   $('#boatCtl').innerHTML = `<h3>Boat control</h3>${sim}${h}`;
   const on = (id, f) => { const e = document.getElementById(id); if (e) e.onclick = ev => { ev.preventDefault(); f(); }; };
   const pk = $('#bPick'); if (pk) pk.onchange = () => { bt.id = pk.value; if (bt.unwatch) bt.unwatch(); bt.unwatch = null; startBoat(); };
-  on('bSign', () => boat.signIn().catch(e => alert('Sign-in failed: ' + e.message)));
-  on('bOut', () => { if (isDriver()) eStop(); boat.signOut(); });
+  on('bSign', signIn);
+  on('bOut', () => { if (isDriver()) eStop(); account.signOut(); });
   on('bReq', () => boat.request(bt.id, bt.user).catch(e => alert('Could not send the request: ' + e.message)));
   on('bCancel', () => boat.cancel(bt.id, bt.user).catch(() => {}));
   on('bStop', eStop);
@@ -423,6 +496,107 @@ const release = () => { bt.keys.clear(); if (bt.vec) setVec(null); };
 addEventListener('blur', release);
 document.addEventListener('visibilitychange', () => { if (document.hidden) release(); });
 
+/* ---------------------------------------------------------------- account */
+function signIn() { account.signIn().catch(e => alert('Sign-in failed: ' + e.message)); }
+function renderUser() {
+  const el = $('#userBox'); if (!el) return;
+  el.innerHTML = st.user ? `<span title="${esc(st.user.email || '')}">${esc(st.user.name)}</span> <a href="#" id="uOut">sign out</a>` : '<a href="#" id="uIn">Sign in</a>';
+  const o = $('#uOut'); if (o) o.onclick = e => { e.preventDefault(); if (isDriver()) eStop(); account.signOut(); };
+  const i = $('#uIn'); if (i) i.onclick = e => { e.preventDefault(); signIn(); };
+}
+function renderDevSel() {
+  const el = $('#devSel'); if (!el) return;
+  const ids = devIds(), extra = st.all.some(m => m.device === 'MANUAL') ? ['MANUAL'] : [];
+  const html = '<option value="all">All modules</option>' + [...ids, ...extra].map(id => `<option value="${esc(id)}">${esc(devLabel(id))}${isOwner(id) ? ' (mine)' : ''}</option>`).join('');
+  if (el.dataset.h !== html) { el.innerHTML = html; el.dataset.h = html; }
+  el.value = [...el.options].some(o => o.value === st.device) ? st.device : 'all';
+}
+
+/* ---------------------------------------------------------------- modules: one section per unit, with trend */
+// WQI: lower is better. A place counts as changed when the WQI moves by at least 5 points or 10 % of the first value, whichever is larger.
+function trendOf(items) {
+  const ok = items.filter(m => !m.phPending).map(m => ({ m, q: Q(m) })).filter(o => o.q.valid);
+  if (ok.length < 2) return { n: ok.length, kind: ok.length ? 'one' : 'none', first: ok[0], last: ok[ok.length - 1] };
+  const first = ok[0], last = ok[ok.length - 1], d = first.q.wqi - last.q.wqi, need = Math.max(5, Math.abs(first.q.wqi) * 0.1);
+  return { n: ok.length, first, last, d, kind: d >= need ? 'better' : -d >= need ? 'worse' : 'same' };
+}
+const TREND = { better: ['Improved', 'ok', '▲'], worse: ['Worsened', 'Not', '▼'], same: ['Stable', 'neutral', '■'], one: ['One visit only', '', ''], none: ['pH pending', '', ''] };
+const trendPill = t => (TREND[t.kind][1] ? `<span class="pill ${TREND[t.kind][1]}">${TREND[t.kind][2]} ${TREND[t.kind][0]}</span>` : `<span class="small">${TREND[t.kind][0]}</span>`);
+function delta(a, b, dec, unit, goodDown) {
+  const d = b - a; if (!isFinite(d)) return '-';
+  const s = (d > 0 ? '+' : '') + d.toFixed(dec) + unit;
+  if (Math.abs(d) < Math.pow(10, -dec)) return '<span class="small">no change</span>';
+  const col = !goodDown ? 'var(--tx)' : d < 0 ? '#9fe3b6' : '#ffb3ab';   // for TDS and turbidity, a fall is better
+  return `<span style="color:${col}">${s}</span>`;
+}
+function modulePlaces(id) {
+  return st.allSpots.map(s => ({ s, items: s.items.filter(m => m.device === id) })).filter(p => p.items.length)
+    .map(p => ({ ...p, latest: p.items[p.items.length - 1], trend: trendOf(p.items) })).sort((a, b) => b.latest.ts - a.latest.ts);
+}
+function watchOwnerReqs() {
+  if (!st.user) return;
+  for (const id of devIds()) if (!st.ownerUnsub[id] && !isOwner(id)) {
+    st.ownerUnsub[id] = true;
+    account.watchOwnerReq(id, st.user.uid, v => { st.ownerReq[id] = v; if (st.view === 'modules') renderModules(); }).then(f => (st.ownerUnsub[id] = f)).catch(() => {});
+  }
+}
+function ownBlock(id) {
+  if (isOwner(id)) return `<span class="pill ok">Mine</span>`;
+  if (!st.user) return `<button class="b" data-sign>Sign in to activate</button>`;
+  return st.ownerReq[id] ? `<span class="small">Activation requested · waiting for admin</span> <button class="b" data-cancel="${esc(id)}">Cancel</button>`
+    : `<button class="b pri" data-activate="${esc(id)}">Activate this module</button>`;
+}
+function renderModules() {
+  const el = $('#modBody'), ids = devIds();
+  if (st.module && !st.devices[st.module]) st.module = null;
+  if (!st.module) {
+    const mine = ids.filter(isOwner), rest = ids.filter(i => !isOwner(i));
+    const card = id => {
+      const d = st.devices[id], places = modulePlaces(id), n = places.reduce((a, p) => a + p.items.length, 0), last = places[0];
+      const cnt = k => places.filter(p => p.trend.kind === k).length, own = Object.values(ownersOf(id)).map(o => o.name).filter(Boolean);
+      return `<div class="card mod" data-open="${esc(id)}" style="border-left:5px solid ${devColor(id)}">
+        <div style="display:flex;justify-content:space-between;gap:8px;align-items:start"><div><div style="font-size:17px;font-weight:700">${esc(d.name || id)}</div><div class="small">${esc(id)} · ${esc(L.MODELS[d.model || 'lite'].name)}${d.boat ? ' · boat' : ''}</div></div>${isOwner(id) ? '<span class="pill ok">Mine</span>' : ''}</div>
+        <div class="small" style="margin-top:6px">Owner: ${own.length ? esc(own.join(', ')) : 'not activated yet'}</div>
+        <div style="margin-top:6px">${places.length} place${places.length === 1 ? '' : 's'} · ${n} reading${n === 1 ? '' : 's'}${last ? ` · last ${esc(L.timeAgo(last.latest.ts))} at ${esc(last.s.name)}` : ''}</div>
+        <div class="chips">${cnt('better') ? `<span class="chip y">▲ ${cnt('better')} improved</span>` : ''}${cnt('worse') ? `<span class="chip" style="border-color:var(--bad);color:#ffb3ab">▼ ${cnt('worse')} worsened</span>` : ''}${cnt('same') ? `<span class="chip">■ ${cnt('same')} stable</span>` : ''}</div></div>`;
+    };
+    el.innerHTML = (ids.length ? '' : '<div class="card empty">No modules registered yet. The admin adds them on the admin page.</div>') +
+      (mine.length ? `<h3 class="h3">My modules</h3><div class="grid g-auto">${mine.map(card).join('')}</div>` : (st.user ? '' : '<div class="banner">Sign in to see your own module first. Viewing every module is open to all.</div>')) +
+      (rest.length ? `<h3 class="h3" style="margin-top:8px">${mine.length ? 'Other modules' : 'All modules'}</h3><div class="grid g-auto">${rest.map(card).join('')}</div>` : '');
+    el.querySelectorAll('[data-open]').forEach(c => c.onclick = () => { st.module = c.dataset.open; renderModules(); window.scrollTo(0, 0); });
+    return;
+  }
+  const id = st.module, d = st.devices[id], places = modulePlaces(id), items = places.flatMap(p => p.items).sort((a, b) => a.ts - b.ts);
+  const own = Object.values(ownersOf(id)).map(o => o.name).filter(Boolean), pend = items.filter(m => m.phPending).length;
+  el.innerHTML = `<div class="row"><button class="b" id="modBack">← All modules</button></div>
+    <div class="card" style="border-left:5px solid ${devColor(id)}">
+      <div style="display:flex;justify-content:space-between;gap:8px;align-items:start;flex-wrap:wrap"><div><div class="big" style="font-size:22px">${esc(d.name || id)}</div>
+        <div class="small">${esc(id)} · ${esc(L.MODELS[d.model || 'lite'].name)}${d.boat ? ' · has boat base' : ''} · Owner: ${own.length ? esc(own.join(', ')) : 'not activated yet'}</div></div><div>${ownBlock(id)}</div></div>
+      <div style="margin-top:8px">${places.length} place${places.length === 1 ? '' : 's'} surveyed · ${items.length} reading${items.length === 1 ? '' : 's'}${pend ? ` · <b>${pend} waiting for pH</b>` : ''}</div>
+      <div class="row" style="margin:10px 0 0"><button class="b" id="modMap">Show on map</button>${items.length ? '<button class="b" id="modCsv">Download CSV</button>' : ''}${d.boat && (isOwner(id) || isAdminUser()) ? '<button class="b" id="modBoat">Drive boat</button>' : ''}</div></div>
+    <div class="card"><h3>Water health by place</h3>${places.length ? `<div style="overflow:auto"><table><tr><th>Place</th><th>Visits</th><th>First (WQI)</th><th>Latest (WQI)</th><th>Trend</th><th>pH</th><th>TDS</th><th>Turbidity</th></tr>
+      ${places.map(p => { const t = p.trend, f = t.first, l = t.last, two = t.n >= 2;
+        return `<tr data-spot="${esc(p.s.id)}" style="cursor:pointer"><td><b>${esc(p.s.name)}</b><div class="small">${p.s.lat.toFixed(4)}, ${p.s.lon.toFixed(4)}</div></td><td>${p.items.length}</td>
+        <td>${f ? `${f.q.wqi} <span class="small">${esc(new Date(f.m.ts * 1000).toLocaleDateString([], { day: 'numeric', month: 'short' }))}</span>` : '-'}</td>
+        <td>${l ? `<span class="pill" style="background:${l.q.color}">${l.q.wqi}</span> <span class="small">${esc(new Date(l.m.ts * 1000).toLocaleDateString([], { day: 'numeric', month: 'short' }))}</span>` : '-'}</td>
+        <td>${trendPill(t)}</td><td>${two ? delta(f.m.ph, l.m.ph, 2, '', false) : '-'}</td><td>${two ? delta(f.q.r.tds, l.q.r.tds, 0, ' mg/L', true) : '-'}</td><td>${two ? delta(f.m.turb, l.m.turb, 1, ' NTU', true) : '-'}</td></tr>`; }).join('')}
+      </table></div>
+      <div class="disc">Trend compares the first and the latest complete reading at each place. WQI: lower is better. “Improved” = WQI fell by at least 5 points or 10 %, whichever is larger; “Worsened” = it rose by that much. Readings still waiting for pH are left out. Tap a place for its full history.</div>`
+      : '<div class="empty">No readings from this module yet.</div>'}</div>`;
+  const on = (sel, f) => { const e = el.querySelector(sel); if (e) e.onclick = f; };
+  on('#modBack', () => { st.module = null; renderModules(); });
+  on('#modMap', () => { pickDevice(id); setView('map'); });
+  on('#modCsv', () => downloadCsv(null, items, `hydrasense_${id}`));
+  on('#modBoat', () => { pickDevice(id); bt.id = id; if (bt.unwatch) bt.unwatch(); bt.unwatch = null; setMode('dynamic'); setView('boat'); });
+  el.querySelectorAll('tr[data-spot]').forEach(r => r.onclick = () => { pickDevice(id); setView('history'); $('#histSpot').value = r.dataset.spot; renderHistory(); });
+  wireOwnBlock(el);
+}
+function wireOwnBlock(el) {
+  el.querySelectorAll('[data-sign]').forEach(b => b.onclick = signIn);
+  el.querySelectorAll('[data-activate]').forEach(b => b.onclick = () => account.requestOwner(b.dataset.activate, st.user).then(() => { st.ownerReq[b.dataset.activate] = true; renderModules(); }).catch(e => alert('Could not send the request: ' + e.message)));
+  el.querySelectorAll('[data-cancel]').forEach(b => b.onclick = () => account.cancelOwner(b.dataset.cancel, st.user).then(() => { st.ownerReq[b.dataset.cancel] = false; renderModules(); }).catch(() => {}));
+}
+
 /* ---------------------------------------------------------------- shell */
 function setMode(m) {
   st.mode = m === 'dynamic' ? 'dynamic' : 'static'; store.set('mode', st.mode);
@@ -451,19 +625,32 @@ function render() {
   else if (st.view === 'history') renderHistory();
   else if (st.view === 'compare') renderCompare();
   else if (st.view === 'qr') renderQr();
+  else if (st.view === 'modules') renderModules();
   else if (st.view === 'boat') renderBoat();
 }
 
 document.querySelectorAll('#nav button').forEach(b => b.onclick = () => setView(b.dataset.view));
 document.querySelectorAll('#modeSeg button').forEach(b => b.onclick = () => setMode(b.dataset.mode));
 $('#histSpot').onchange = () => renderHistory();
+$('#devSel').onchange = e => pickDevice(e.target.value);
+$('#qrDev').onchange = () => renderQr();
 $('#showTest').onchange = e => { st.showTest = e.target.checked; recompute(); };
 
 try { initMap(); } catch (e) { $('#banner').innerHTML = '<div class="banner err">Map could not load (check internet connection).</div>'; }
 setMode(st.mode);
+// open on the signed-in user's own module, unless a QR link or the user already picked one
+function autoPick() {
+  if (st.deviceChosen || !st.user) return;
+  const mine = myDevices(); if (mine.length) { st.deviceChosen = true; st.device = mine[0]; st.fitted = false; }
+}
+account.onUser(u => {
+  st.user = u; bt.user = u; renderUser();
+  if (u) { autoPick(); watchOwnerReqs(); }
+  watchReq(); renderBoat(true); recompute();
+}).catch(() => {});
 connect({
   onMeasurements: list => { st.all = list; recompute(); },
-  onDevices: d => { st.devices = d || {}; if (st.mode === 'dynamic') startBoat(); recompute(); },
+  onDevices: d => { st.devices = d || {}; autoPick(); watchOwnerReqs(); if (st.mode === 'dynamic') startBoat(); recompute(); },
   onSettings: s => { st.settings = s || {}; recompute(); },
   onStatus: (text, ok) => { st.status = { text, ok }; render(); },
 });

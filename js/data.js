@@ -26,6 +26,7 @@ export function demoData() {
         temp: +(s.base.temp + j()).toFixed(1),
         turb: +(s.base.turb * (1 + j() * 0.1) * (polluted ? 6 : 1)).toFixed(1),
         flags: 0, stable: true, calDays: si === 1 ? 41 : 12, sats: 8, batt: 3.9,
+        ...(si >= 3 ? { device: 'HS-002' } : {}),
         ...(si === 4 ? { mode: 'dynamic' } : {}),
       });
     }
@@ -35,10 +36,15 @@ export function demoData() {
 
 function clean(id, v) {
   const m = { id, ...v };
-  for (const k of ['ts', 'lat', 'lon', 'ph', 'tds', 'temp', 'turb']) {
+  for (const k of ['ts', 'lat', 'lon', 'tds', 'temp', 'turb']) {
     m[k] = Number(m[k]);
     if (!isFinite(m[k])) return null;
   }
+  // pH: measured by the device, or typed later from a pH meter (phMan), or still pending
+  const dev = v.ph == null ? NaN : Number(v.ph), man = v.phMan && Number(v.phMan.v);
+  if (isFinite(dev)) { m.ph = dev; m.phSrc = 'm'; }
+  else if (isFinite(man)) { m.ph = man; m.phSrc = 'k'; }
+  else { m.ph = NaN; m.phSrc = null; m.phPending = true; }
   for (const k of ['tan', 'ec', 'orp', 'do']) { if (v[k] !== undefined) { m[k] = Number(v[k]); if (!isFinite(m[k])) delete m[k]; } }
   m.test = v.test === true;
   return m;
@@ -61,11 +67,19 @@ function fbAuth() {
   return authP;
 }
 
+const demoState = { h: null, list: [] };
+
 export async function connect(h) {
   if (isDemo) {
-    h.onDevices({ 'HS-001': { name: 'Demo device', model: 'commercial', boat: true } });
+    demoState.h = h;
+    demoState.list = demoData();
+    // the newest reading of each module has no pH yet, to show manual pH entry (Unit 1 belongs to the demo user)
+    for (const d of ['HS-001', 'HS-002']) { const l = demoState.list.filter(m => m.device === d).sort((x, y) => x.ts - y.ts).pop(); if (l) delete l.ph; }
+    demoState.list = demoState.list.map(m => clean(m.id, m)).filter(Boolean);
+    h.onDevices({ 'HS-001': { name: 'Unit 1', model: 'commercial', boat: true, owners: { demo: { name: 'Demo user' } } },
+                  'HS-002': { name: 'Unit 2', model: 'lite', boat: false, owners: { other: { name: 'Friend' } } } });
     h.onSettings({ spotNames: {}, spotTypes: {} });
-    h.onMeasurements(demoData());
+    h.onMeasurements(demoState.list);
     h.onStatus('Demo data - not connected to Firebase', true);
     return;
   }
@@ -84,6 +98,30 @@ export async function connect(h) {
     h.onStatus('Could not connect: ' + e.message, false);
   }
 }
+
+/* ------------------------------------------------------------------ account, module ownership, manual pH
+ *   devices/{id}/owners/{uid}   written by the admin   { name, t }
+ *   ownerReq/{id}/{uid}         written by the user    { name, email, t }   ("Activate this module")
+ *   measurements/{mid}/phMan    written by an owner of that reading's device, or the admin  { v, by, t }
+ */
+const liveAccount = {
+  async onUser(cb) { const { authM, auth } = await fbAuth(); authM.onAuthStateChanged(auth, u => cb(u ? { uid: u.uid, name: u.displayName || u.email, email: u.email } : null)); },
+  async signIn() { const { authM, auth } = await fbAuth(); await authM.signInWithPopup(auth, new authM.GoogleAuthProvider()); },
+  async signOut() { const { authM, auth } = await fbAuth(); await authM.signOut(auth); },
+  async watchOwnerReq(id, uid, cb) { const { rtdb, db } = await fb(); return rtdb.onValue(rtdb.ref(db, `${DB_ROOT}/ownerReq/${id}/${uid}`), s => cb(s.exists()), () => cb(false)); },
+  async requestOwner(id, user) { const { rtdb, db } = await fb(); await rtdb.set(rtdb.ref(db, `${DB_ROOT}/ownerReq/${id}/${user.uid}`), { name: String(user.name).slice(0, 60), email: String(user.email).slice(0, 80), t: rtdb.serverTimestamp() }); },
+  async cancelOwner(id, user) { const { rtdb, db } = await fb(); await rtdb.remove(rtdb.ref(db, `${DB_ROOT}/ownerReq/${id}/${user.uid}`)); },
+  async savePh(mid, v, user) { const { rtdb, db } = await fb(); await rtdb.set(rtdb.ref(db, `${DB_ROOT}/measurements/${mid}/phMan`), { v, by: user.uid, t: rtdb.serverTimestamp() }); },
+  async clearPh(mid) { const { rtdb, db } = await fb(); await rtdb.remove(rtdb.ref(db, `${DB_ROOT}/measurements/${mid}/phMan`)); },
+};
+const demoAccount = {
+  async onUser(cb) { cb({ uid: 'demo', name: 'Demo user', email: 'demo@example.com' }); },
+  async signIn() {}, async signOut() {},
+  async watchOwnerReq(id, uid, cb) { cb(false); return () => {}; }, async requestOwner() {}, async cancelOwner() {},
+  async savePh(mid, v) { const m = demoState.list.find(x => x.id === mid); if (m) { Object.assign(m, { ph: v, phSrc: 'k', phPending: false, phMan: { v } }); demoState.h.onMeasurements([...demoState.list]); } },
+  async clearPh(mid) { const m = demoState.list.find(x => x.id === mid); if (m && m.phSrc === 'k') { Object.assign(m, { ph: NaN, phSrc: null, phPending: true }); delete m.phMan; demoState.h.onMeasurements([...demoState.list]); } },
+};
+export const account = isDemo ? demoAccount : liveAccount;
 
 /* ------------------------------------------------------------------ boat control (Dynamic mode)
  * Database nodes (see docs/BOAT_CONTRACT.md):
