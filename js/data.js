@@ -80,6 +80,12 @@ export async function connect(h) {
                   'HS-002': { name: 'Unit 2', model: 'lite', boat: false, owners: { other: { name: 'Friend' } } } });
     h.onSettings({ spotNames: {}, spotTypes: {} });
     h.onMeasurements(demoState.list);
+    const nowS = Math.floor(Date.now() / 1000);
+    demoState.live = {
+      'HS-001': clean('live-HS-001', { device: 'HS-001', ts: nowS - 40, lat: 22.5731, lon: 88.3642, tds: 352, temp: 28.1, turb: 3.4, flags: 0, stable: true, calDays: 12, sats: 8, batt: 3.9 }),
+      'HS-002': clean('live-HS-002', { device: 'HS-002', ts: nowS - 600, lat: 22.5801, lon: 88.3702, ph: 6.1, tds: 1480, temp: 32.5, turb: 66, flags: 0, stable: true, calDays: 20, sats: 7, batt: 3.8 }),
+    };
+    h.onLive && h.onLive({ ...demoState.live });
     h.onStatus('Demo data - not connected to Firebase', true);
     return;
   }
@@ -93,6 +99,8 @@ export async function connect(h) {
       h.onStatus('Live', true);
     }, err);
     rtdb.onValue(rtdb.ref(db, `${DB_ROOT}/devices`), s => h.onDevices(s.val() || {}), err);
+    // live = the newest button-press of each device. It is shown on the Analyse tab and is NOT saved to the history until someone presses Log.
+    rtdb.onValue(rtdb.ref(db, `${DB_ROOT}/live`), s => { const o = {}; s.forEach(c => { const m = clean('live-' + c.key, c.val()); if (m) { m.device = c.key; o[c.key] = m; } }); h.onLive && h.onLive(o); }, () => {});
     rtdb.onValue(rtdb.ref(db, `${DB_ROOT}/settings`), s => h.onSettings(s.val() || {}), err);
   } catch (e) {
     h.onStatus('Could not connect: ' + e.message, false);
@@ -104,6 +112,14 @@ export async function connect(h) {
  *   ownerReq/{id}/{uid}         written by the user    { name, email, t }   ("Activate this module")
  *   measurements/{mid}/phMan    written by an owner of that reading's device, or the admin  { v, by, t }
  */
+// The fields that may be copied from a live reading into the history (the same list the database rules allow)
+const RECORD_FIELDS = ['device', 'ts', 'lat', 'lon', 'tds', 'temp', 'turb', 'flags', 'stable', 'calDays', 'sats', 'batt', 'ec', 'orp', 'do', 'mode', 'note'];
+function pickRecord(m) {
+  const rec = {};
+  for (const k of RECORD_FIELDS) if (m[k] !== undefined && m[k] !== null && !(typeof m[k] === 'number' && !isFinite(m[k]))) rec[k] = m[k];
+  if (m.phSrc === 'm' && isFinite(m.ph)) rec.ph = m.ph;
+  return rec;
+}
 const liveAccount = {
   async onUser(cb) { const { authM, auth } = await fbAuth(); authM.onAuthStateChanged(auth, u => cb(u ? { uid: u.uid, name: u.displayName || u.email, email: u.email } : null)); },
   async signIn() { const { authM, auth } = await fbAuth(); await authM.signInWithPopup(auth, new authM.GoogleAuthProvider()); },
@@ -113,12 +129,23 @@ const liveAccount = {
   async cancelOwner(id, user) { const { rtdb, db } = await fb(); await rtdb.remove(rtdb.ref(db, `${DB_ROOT}/ownerReq/${id}/${user.uid}`)); },
   async savePh(mid, v, user) { const { rtdb, db } = await fb(); await rtdb.set(rtdb.ref(db, `${DB_ROOT}/measurements/${mid}/phMan`), { v, by: user.uid, t: rtdb.serverTimestamp() }); },
   async clearPh(mid) { const { rtdb, db } = await fb(); await rtdb.remove(rtdb.ref(db, `${DB_ROOT}/measurements/${mid}/phMan`)); },
+  // Log = copy one live reading into the permanent history (measurements). Only the owner of the module (or the admin) may do this.
+  async logReading(m, phMeter, user) {
+    const { rtdb, db } = await fb(), rec = pickRecord(m);
+    if (phMeter != null && m.phSrc !== 'm') rec.phMan = { v: phMeter, by: user.uid, t: rtdb.serverTimestamp() };
+    const r = rtdb.push(rtdb.ref(db, `${DB_ROOT}/measurements`)); await rtdb.set(r, rec); return r.key;
+  },
 };
 const demoAccount = {
   async onUser(cb) { cb({ uid: 'demo', name: 'Demo user', email: 'demo@example.com' }); },
   async signIn() {}, async signOut() {},
   async watchOwnerReq(id, uid, cb) { cb(false); return () => {}; }, async requestOwner() {}, async cancelOwner() {},
   async savePh(mid, v) { const m = demoState.list.find(x => x.id === mid); if (m) { Object.assign(m, { ph: v, phSrc: 'k', phPending: false, phMan: { v } }); demoState.h.onMeasurements([...demoState.list]); } },
+  async logReading(m, phMeter, user) {
+    const rec = pickRecord(m), id = 'demo-log-' + Date.now();
+    if (phMeter != null && m.phSrc !== 'm') rec.phMan = { v: phMeter };
+    demoState.list.push(clean(id, rec)); demoState.h.onMeasurements([...demoState.list]); return id;
+  },
   async clearPh(mid) { const m = demoState.list.find(x => x.id === mid); if (m && m.phSrc === 'k') { Object.assign(m, { ph: NaN, phSrc: null, phPending: true }); delete m.phMan; demoState.h.onMeasurements([...demoState.list]); } },
 };
 export const account = isDemo ? demoAccount : liveAccount;
