@@ -140,3 +140,35 @@ The device version (Lite / Commercial / Pro) and "has boat base" are set per dev
 A Lite device is assumed to have a TDS probe that is reliable only up to about 1000 mg/L.
 
 Boat control uses separate nodes: see BOAT_CONTRACT.md.
+
+---
+
+## Analyse and Log (read this first: it changes where the device writes)
+
+A button-press measurement is **no longer saved to the history by the device**. The device writes it to a "live" slot, the website **analyses** it, and only when the owner presses **Log** is it copied into the history.
+
+| | Old | New |
+|---|---|---|
+| Device writes to | `POST .../hydrasense_v2/measurements.json` (new record each time) | `PUT .../hydrasense_v2/live/<DEVICE_ID>.json?auth=<idToken>` (same slot overwritten each time) |
+| Record | same JSON as section 1 | **same JSON, nothing changes** (`device` must equal `<DEVICE_ID>`) |
+| Saved in history | immediately | only when the owner/admin presses **Log** on the Analyse tab |
+
+Everything else (login with the device email and password, the fields, flags, `mode`) stays as written above.
+
+```
+PUT https://hydrasense1-default-rtdb.asia-southeast1.firebasedatabase.app/hydrasense_v2/live/HS-001.json?auth=<idToken>
+Content-Type: application/json
+
+{ "device":"HS-001", "ts":1767225600, "lat":22.5726, "lon":88.3639, "tds":318, "temp":27.6, "turb":3.1, "flags":0 }
+```
+
+Notes
+- Use `PUT` (not `POST`): it replaces the live slot, so there is always exactly one live reading per device.
+- Success returns the JSON you sent. `401 Permission denied` = idToken expired, device not registered, or `device` does not match the slot name.
+- The old path (`POST .../measurements.json`) still works for the device, so old firmware is not broken, but it saves to the history straight away and skips Analyse/Log.
+- Website: **Analyse** tab shows the live reading with the full result (nothing saved). **Log this reading** (owner of that module, or the admin) saves it. If the unit has no pH sensor, type the pH-meter value on the Analyse tab first; it is saved with the reading when you press Log.
+- Static / Dynamic is unchanged. If the device does not send `mode`, the website saves the mode that is selected at the top of the page when Log is pressed.
+
+### ThingSpeak backup (optional)
+
+If `firmware/thingspeak_key.h` exists (it defines `THINGSPEAK_WRITE_KEY`), the firmware also sends each reading to the public ThingSpeak channel 3628685 after the Firebase upload succeeds, at most once every 16 s. Fields: 1 pH, 2 TDS, 3 Temperature, 4 Turbidity, 5 EC, 6 Latitude, 7 Longitude. It is a read-only demo fallback; Firebase stays the primary store. Never put the key file on GitHub.
