@@ -4,13 +4,91 @@
       "devices": {
         ".read": true,
         "$deviceId": {
-          ".write": "auth != null && auth.token.email == 'reevupaul@gmail.com' && auth.token.email_verified == true",
-          ".validate": "newData.hasChildren(['name', 'uid'])"
+          ".write": "auth != null && auth.token.email == 'sreejee070606@gmail.com' && auth.token.email_verified == true",
+          ".validate": "newData.hasChildren(['name', 'uid'])",
+          "owners": {
+            "$uid": {
+              ".validate": "newData.hasChildren(['name']) && newData.child('name').isString() && newData.child('name').val().length <= 60",
+              "name": {
+                ".validate": true
+              },
+              "t": {
+                ".validate": "newData.isNumber()"
+              },
+              "$other": {
+                ".validate": false
+              }
+            }
+          }
         }
       },
       "settings": {
         ".read": true,
-        ".write": "auth != null && auth.token.email == 'reevupaul@gmail.com' && auth.token.email_verified == true"
+        ".write": "auth != null && auth.token.email == 'sreejee070606@gmail.com' && auth.token.email_verified == true"
+      },
+      "live": {
+        ".read": true,
+        "$deviceId": {
+          ".write": "auth != null && ((auth != null && auth.token.email == 'sreejee070606@gmail.com' && auth.token.email_verified == true) || root.child('hydrasense_v2/devices').child($deviceId).child('uid').val() === auth.uid)",
+          ".validate": "newData.hasChildren(['device', 'ts', 'lat', 'lon', 'tds', 'temp', 'turb']) && newData.child('device').val() === $deviceId",
+          "device": {
+            ".validate": "newData.isString()"
+          },
+          "ts": {
+            ".validate": "newData.isNumber() && newData.val() > 1700000000 && newData.val() <= now / 1000 + 600"
+          },
+          "lat": {
+            ".validate": "newData.isNumber() && newData.val() >= -90 && newData.val() <= 90"
+          },
+          "lon": {
+            ".validate": "newData.isNumber() && newData.val() >= -180 && newData.val() <= 180"
+          },
+          "ph": {
+            ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 14"
+          },
+          "tds": {
+            ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 5000"
+          },
+          "temp": {
+            ".validate": "newData.isNumber() && newData.val() >= -5 && newData.val() <= 70"
+          },
+          "turb": {
+            ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 4000"
+          },
+          "flags": {
+            ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 255"
+          },
+          "batt": {
+            ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 6"
+          },
+          "stable": {
+            ".validate": "newData.isBoolean()"
+          },
+          "calDays": {
+            ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 3650"
+          },
+          "sats": {
+            ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 60"
+          },
+          "note": {
+            ".validate": "newData.isString() && newData.val().length <= 80"
+          },
+          "ec": {
+            ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 20000"
+          },
+          "orp": {
+            ".validate": "newData.isNumber() && newData.val() >= -2000 && newData.val() <= 2000"
+          },
+          "do": {
+            ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 30"
+          },
+          "mode": {
+            ".validate": "newData.val() === 'static' || newData.val() === 'dynamic'"
+          },
+          "$other": {
+            ".validate": false
+          }
+        }
       },
       "measurements": {
         ".read": true,
@@ -18,8 +96,8 @@
           "ts"
         ],
         "$mid": {
-          ".write": "(auth != null && auth.token.email == 'reevupaul@gmail.com' && auth.token.email_verified == true) || (auth != null && !data.exists() && newData.exists() && root.child('hydrasense_v2/devices').child(newData.child('device').val()).child('uid').val() === auth.uid)",
-          ".validate": "newData.hasChildren(['device', 'ts', 'lat', 'lon', 'ph', 'tds', 'temp', 'turb']) && (!newData.child('test').exists() || newData.child('test').val() === false || (auth != null && auth.token.email == 'reevupaul@gmail.com'))",
+          ".write": "(auth != null && auth.token.email == 'sreejee070606@gmail.com' && auth.token.email_verified == true) || (auth != null && !data.exists() && newData.exists() && (root.child('hydrasense_v2/devices').child(newData.child('device').val()).child('uid').val() === auth.uid || root.child('hydrasense_v2/devices').child(newData.child('device').val()).child('owners').child(auth.uid).exists()))",
+          ".validate": "newData.hasChildren(['device', 'ts', 'lat', 'lon', 'tds', 'temp', 'turb']) && (!newData.child('test').exists() || newData.child('test').val() === false || (auth != null && auth.token.email == 'sreejee070606@gmail.com'))",
           "device": {
             ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 32"
           },
@@ -81,7 +159,7 @@
             ".validate": "newData.val() === 'static' || newData.val() === 'dynamic'"
           },
           "kit": {
-            ".validate": "auth != null && auth.token.email == 'reevupaul@gmail.com'",
+            ".validate": "auth != null && auth.token.email == 'sreejee070606@gmail.com'",
             "tan": {
               ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 100"
             },
@@ -106,10 +184,27 @@
           },
           "$other": {
             ".validate": false
+          },
+          "phMan": {
+            ".write": "auth != null && data.parent().exists() && ((auth != null && auth.token.email == 'sreejee070606@gmail.com' && auth.token.email_verified == true) || root.child('hydrasense_v2/devices').child(data.parent().child('device').val()).child('owners').child(auth.uid).exists())",
+            ".validate": "newData.hasChildren(['v', 'by', 't']) && newData.child('by').val() === auth.uid",
+            "v": {
+              ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 14"
+            },
+            "by": {
+              ".validate": "newData.isString()"
+            },
+            "t": {
+              ".validate": "newData.isNumber()"
+            },
+            "$other": {
+              ".validate": false
+            }
           }
         }
       },
       "boats": {
+        ".read": "auth != null && auth.token.email == 'sreejee070606@gmail.com' && auth.token.email_verified == true",
         "$bid": {
           "status": {
             ".read": true,
@@ -117,7 +212,7 @@
           },
           "cmd": {
             ".read": true,
-            ".write": "(auth != null && auth.token.email == 'reevupaul@gmail.com' && auth.token.email_verified == true) || (auth != null && root.child('hydrasense_v2/boats').child($bid).child('driver').child('uid').val() === auth.uid)",
+            ".write": "(auth != null && auth.token.email == 'sreejee070606@gmail.com' && auth.token.email_verified == true) || (auth != null && root.child('hydrasense_v2/boats').child($bid).child('driver').child('uid').val() === auth.uid) || (auth != null && root.child('hydrasense_v2/devices').child($bid).child('owners').child(auth.uid).exists())",
             ".validate": "newData.hasChildren(['l', 'r', 'arm', 'seq', 'by']) && newData.child('by').val() === auth.uid",
             "l": {
               ".validate": "newData.isNumber() && newData.val() >= -100 && newData.val() <= 100"
@@ -149,13 +244,13 @@
           },
           "driver": {
             ".read": true,
-            ".write": "auth != null && auth.token.email == 'reevupaul@gmail.com' && auth.token.email_verified == true"
+            ".write": "auth != null && auth.token.email == 'sreejee070606@gmail.com' && auth.token.email_verified == true"
           },
           "requests": {
-            ".read": "auth != null && auth.token.email == 'reevupaul@gmail.com' && auth.token.email_verified == true",
+            ".read": "auth != null && auth.token.email == 'sreejee070606@gmail.com' && auth.token.email_verified == true",
             "$uid": {
               ".read": "auth != null && auth.uid === $uid",
-              ".write": "(auth != null && auth.uid === $uid) || (auth != null && auth.token.email == 'reevupaul@gmail.com' && auth.token.email_verified == true)",
+              ".write": "(auth != null && auth.uid === $uid) || (auth != null && auth.token.email == 'sreejee070606@gmail.com' && auth.token.email_verified == true)",
               ".validate": "newData.hasChildren(['name', 't'])",
               "name": {
                 ".validate": "newData.isString() && newData.val().length <= 60"
@@ -169,6 +264,28 @@
               "$other": {
                 ".validate": false
               }
+            }
+          }
+        }
+      },
+      "ownerReq": {
+        ".read": "auth != null && auth.token.email == 'sreejee070606@gmail.com' && auth.token.email_verified == true",
+        "$deviceId": {
+          "$uid": {
+            ".read": "auth != null && auth.uid === $uid",
+            ".write": "(auth != null && auth.uid === $uid && root.child('hydrasense_v2/devices').child($deviceId).exists()) || (auth != null && auth.token.email == 'sreejee070606@gmail.com' && auth.token.email_verified == true)",
+            ".validate": "newData.hasChildren(['name', 't'])",
+            "name": {
+              ".validate": "newData.isString() && newData.val().length <= 60"
+            },
+            "email": {
+              ".validate": "newData.isString() && newData.val().length <= 80"
+            },
+            "t": {
+              ".validate": "newData.isNumber()"
+            },
+            "$other": {
+              ".validate": false
             }
           }
         }
