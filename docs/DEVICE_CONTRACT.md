@@ -29,7 +29,7 @@ Har button-press measurement = **ek JSON record**.
 | `device` | string | haan | Device ID (admin ne jo diya) | 1-32 chars |
 | `ts` | number | haan | Unix time **seconds** mein (UTC) | > 1700000000, future mein 10 min se zyada nahi |
 | `lat`, `lon` | number | haan | GPS location | -90..90, -180..180 |
-| `ph` | number | haan | pH (calibrated) | 0..14 |
+| `ph` | number | nahi (optional) | pH (calibrated). Agar unit mein pH sensor nahi hai to ye field mat bhejo; owner website par pH meter ki value baad mein daalega (`phMan`) | 0..14 |
 | `tds` | number | haan | ppm (temperature-compensated) | 0..5000 |
 | `temp` | number | haan | Water temperature °C | -5..70 |
 | `turb` | number | haan | NTU | 0..4000 |
