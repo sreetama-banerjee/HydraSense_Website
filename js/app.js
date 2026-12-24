@@ -11,7 +11,7 @@ const store = {
 };
 
 const urlDevice = new URLSearchParams(location.search).get('device');
-const st = { all: [], devices: {}, settings: {}, showTest: false, spots: [], allSpots: [], alerts: [], selected: null, view: 'map', mapReady: false, fitted: false,
+const st = { all: [], live: {}, livePh: {}, anDev: null, logBusy: false, devices: {}, settings: {}, showTest: false, spots: [], allSpots: [], alerts: [], selected: null, view: 'map', mapReady: false, fitted: false,
   device: urlDevice || 'all', deviceChosen: !!urlDevice, user: null, module: null, ownerReq: {}, ownerUnsub: {},
   status: { text: 'connecting...', ok: null }, mode: store.get('mode', 'static'), lang: store.get('lang', 'en'), types: store.get('types', {}), kits: store.get('kits', {}) };
 let map, markerLayer, boatLayer;
@@ -148,19 +148,19 @@ function readingRows(m, x) {
   return rows.join('');
 }
 
-function panelHTML(s) {
+function panelHTML(s, live = false) {
   const m = s.latest, x = m.phPending ? { valid: false, pending: true } : L.assess(m, optsFor(m));
   const own = Object.values(ownersOf(m.device)).map(o => o.name).filter(Boolean);
   const dev = `${devLabel(m.device)}${own.length ? ' (' + own.join(', ') + ')' : ''}${isOwner(m.device) ? ' · Mine' : ''}`;
   const head = `<div style="display:flex;justify-content:space-between;gap:8px;align-items:start">
-      <div><div class="big" style="font-size:20px">${esc(s.name)}${m.test ? '<span class="tag-test">TEST</span>' : ''}${m.mode === 'dynamic' ? '<span class="tag-test" style="background:#1f6f8b">BOAT</span>' : ''}</div>
+      <div><div class="big" style="font-size:20px">${esc(live ? 'Live reading' : s.name)}${m.test ? '<span class="tag-test">TEST</span>' : ''}${m.mode === 'dynamic' ? '<span class="tag-test" style="background:#1f6f8b">BOAT</span>' : ''}</div>
       <div class="small">Measured ${esc(when(m.ts))} (${L.timeAgo(m.ts)}) · ${esc(dev)} · ${L.MODELS[modelOf(m)].name}</div>
-      <div class="small">${s.lat.toFixed(5)}, ${s.lon.toFixed(5)} · ${s.items.length} measurement${s.items.length > 1 ? 's' : ''} at this spot</div></div>
-      <button class="b" id="closePanel">✕</button></div>`;
+      <div class="small">${s.lat.toFixed(5)}, ${s.lon.toFixed(5)}${live ? '' : ` · ${s.items.length} measurement${s.items.length > 1 ? 's' : ''} at this spot`}</div></div>
+      ${live ? '' : '<button class="b" id="closePanel">✕</button>'}</div>`;
   if (x.pending) return `<div class="card">${head}
       <div class="banner" style="margin-top:10px"><b>pH pending.</b> This unit has no pH sensor. Measure the same water with the pH meter and add the value below to see the full result.</div>
       <table class="rt"><tr><td>Temperature</td><td><b>${m.temp.toFixed(1)} °C</b></td><td>${srcTag('m')}</td></tr><tr><td>Turbidity</td><td><b>${m.turb.toFixed(1)} NTU</b></td><td>${srcTag('m')}</td></tr><tr><td>TDS</td><td><b>${Math.round(m.tds)} mg/L</b></td><td>${srcTag('m')}</td></tr></table></div>
-    ${phCard(m)}`;
+    ${live ? livePhCard(m) : phCard(m)}`;
   if (!x.valid) return `<div class="card">${head}<div class="banner err" style="margin-top:10px">This reading could not be analysed (a sensor value is missing or out of range).</div></div>`;
   const type = typeOf(s), u = x.a.uses, alerts = L.alertsForMeasurement(m, s.items.slice(0, -1), { optsFor });
   const advice = x.advice(type), fish = x.fish(type === 'pit'), kl = st.kits[m.id] || {};
@@ -191,7 +191,7 @@ function panelHTML(s) {
     <div class="small">${x.mining.parts.length ? 'Why: ' + x.mining.parts.map(esc).join(', ') : 'No acid, salt or turbidity signal in these readings.'}</div>
     <div class="disc">This only signals <b>suspected</b> mining pollution. Heavy metals are not measured. A High result means: get a lab test.</div></div>` : ''}
 
-  ${m.phSrc === 'k' ? phCard(m) : ''}
+  ${m.phSrc === 'k' ? (live ? livePhCard(m) : phCard(m)) : ''}
   <div class="card"><h3>Readings</h3>
     <div style="overflow:auto"><table class="rt">${readingRows(m, x)}</table></div>
     <details style="margin-top:8px" ${Object.keys(kl).length ? 'open' : ''}><summary>Add test-kit values ${srcTag('k')}</summary>
@@ -211,7 +211,7 @@ function panelHTML(s) {
 
   <div class="card"><h3>Alerts for this measurement</h3>
     ${alerts.length ? alerts.map(a => `<div class="al ${a.severity}" style="cursor:default"><b>${a.severity.toUpperCase()}</b> · ${esc(a.msg)}</div>`).join('') : '<div class="small">No alerts.</div>'}
-    <div style="margin-top:8px"><button class="b" id="goHist">View history of this spot</button></div></div>`;
+    ${live ? '' : '<div style="margin-top:8px"><button class="b" id="goHist">View history of this spot</button></div>'}</div>`;
 }
 
 function phCard(m) {
@@ -236,6 +236,18 @@ function wirePh(m) {
   const si = el.querySelector('#phSign'); if (si) si.onclick = e => { e.preventDefault(); signIn(); };
 }
 
+/* type / language / test-kit buttons of a result panel (used by the Map panel and the Analyse tab); `after` redraws */
+function wirePanel(el, s, after) {
+  el.querySelectorAll('[data-type]').forEach(b => b.onclick = () => { st.types[s.id] = b.dataset.type; store.set('types', st.types); after(true); });
+  el.querySelectorAll('[data-lang]').forEach(b => b.onclick = () => { st.lang = b.dataset.lang; store.set('lang', st.lang); after(true); });
+  const id = s.latest.id, saveKit = v => { if (v) st.kits[id] = v; else delete st.kits[id]; store.set('kits', st.kits); after(false); };
+  const ka = el.querySelector('#kitApply'); if (ka) ka.onclick = () => {
+    const v = {};
+    el.querySelectorAll('[data-kit]').forEach(i => { const k = i.dataset.kit; if (k === 'h2s') { if (i.value) v.h2s = i.value; } else { const n = parseFloat(i.value); if (isFinite(n) && n >= 0) v[k] = n; } });
+    saveKit(Object.keys(v).length ? v : null);
+  };
+  const kc = el.querySelector('#kitClear'); if (kc) kc.onclick = () => saveKit(null);
+}
 function renderPanel() {
   const el = $('#panel');
   const s = st.selected && spotById(st.selected);
@@ -244,15 +256,7 @@ function renderPanel() {
     $('#closePanel').onclick = () => { st.selected = null; render(); };
     wirePh(s.latest);
     const gh = $('#goHist'); if (gh) gh.onclick = () => { setView('history'); $('#histSpot').value = s.id; render(); };
-    el.querySelectorAll('[data-type]').forEach(b => b.onclick = () => { st.types[s.id] = b.dataset.type; store.set('types', st.types); renderPanel(); });
-    el.querySelectorAll('[data-lang]').forEach(b => b.onclick = () => { st.lang = b.dataset.lang; store.set('lang', st.lang); renderPanel(); });
-    const id = s.latest.id, saveKit = v => { if (v) st.kits[id] = v; else delete st.kits[id]; store.set('kits', st.kits); recompute(); };
-    const ka = $('#kitApply'); if (ka) ka.onclick = () => {
-      const v = {};
-      el.querySelectorAll('[data-kit]').forEach(i => { const k = i.dataset.kit; if (k === 'h2s') { if (i.value) v.h2s = i.value; } else { const n = parseFloat(i.value); if (isFinite(n) && n >= 0) v[k] = n; } });
-      saveKit(Object.keys(v).length ? v : null);
-    };
-    const kc = $('#kitClear'); if (kc) kc.onclick = () => saveKit(null);
+    wirePanel(el, s, recompute);
     return;
   }
   if (!st.spots.length) {
@@ -268,6 +272,62 @@ function renderPanel() {
   el.innerHTML = `<div class="card"><h3>Measured spots (${st.spots.length})${st.device !== 'all' ? ' · ' + esc(devLabel(st.device)) : ''}</h3><table>${rows}</table>
     <div class="disc">Tap a marker or a row for full details. Spots within ${SPOT_RADIUS_M} m are grouped together.</div></div>`;
   el.querySelectorAll('tr[data-id]').forEach(r => r.onclick = () => { st.selected = r.dataset.id; render(); const s = spotById(st.selected); if (s && map) map.setView([s.lat, s.lon], Math.max(map.getZoom(), 15)); });
+}
+
+/* ---------------------------------------------------------------- Analyse (look at the newest reading) and Log (save it)
+ *  Analyse: the device writes every button-press to live/{device}. This tab analyses it. Nothing is saved to the history.
+ *  Log:     the owner of the module (or the admin) presses Log and the reading is copied into measurements (map, history, compare).
+ */
+const isLogged = m => st.all.some(x => x.device === m.device && x.ts === m.ts);
+function liveReading(id) {
+  const m = st.live[id]; if (!m) return null;
+  const p = st.livePh[id];
+  return m.phPending && p && p.ts === m.ts ? { ...m, ph: p.v, phSrc: 'k', phPending: false, phLocal: true } : m;
+}
+function livePhCard(m) {
+  const has = !!m.phLocal;
+  return `<div class="card"><h3>pH from pH meter ${srcTag('k')}</h3>${has ? `<div>Value used for this analysis: <b>${m.ph.toFixed(2)}</b></div>` : ''}
+    <div class="row" style="margin:6px 0 0"><input type="number" id="lphIn" min="0" max="14" step="0.01" placeholder="e.g. 7.20" value="${has ? m.ph : ''}" style="width:120px">
+      <button class="b pri" id="lphSave">${has ? 'Update pH' : 'Use this pH'}</button>${has ? '<button class="b" id="lphDel">Remove</button>' : ''}</div><div class="msg small" id="lphMsg"></div>
+    <div class="disc">This unit has no pH sensor. Measure the same water with the pH meter and type the value. It is used for this analysis only, and is saved with the reading if you press Log.</div></div>`;
+}
+function renderAnalyse() {
+  const el = $('#anBody'), ids = Object.keys(st.live).sort();
+  if (!ids.length) {
+    el.innerHTML = `<div class="card empty"><div style="font-size:18px;color:var(--tx);margin-bottom:6px">No live reading yet</div>
+      Switch on a HydraSense device and press its measure button. The reading appears here for analysis. Nothing is saved until you press <b>Log</b>.</div>`;
+    return;
+  }
+  const id = st.anDev && st.live[st.anDev] ? st.anDev : (st.device !== 'all' && st.live[st.device] ? st.device : (myDevices().find(i => st.live[i]) || ids[0]));
+  st.anDev = id;
+  const m = liveReading(id), logged = isLogged(m), can = isOwner(id) || isAdminUser();
+  const s = { id: 'live:' + id, name: 'Live reading', latest: m, items: [m], lat: m.lat, lon: m.lon };
+  let act;
+  if (logged) act = `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">${pill('ok', 'Logged')}<span class="small">This reading is saved in the history.</span><button class="b" id="anMap">Show on map</button></div>`;
+  else if (can) act = `<div class="row" style="margin:0"><button class="b pri" id="anLog" ${st.logBusy ? 'disabled' : ''}>${st.logBusy ? 'Saving...' : 'Log this reading'}</button><span class="small">Saves it to the cloud, so it appears on the map, in History and in the CSV.</span></div><div class="msg small" id="anMsg"></div>`;
+  else if (!st.user) act = `<div class="small">Not saved. Only the owner of ${esc(devLabel(id))} can log it. <a href="#" id="anSign">Sign in</a></div>`;
+  else act = `<div class="small">Not saved. Only the owner of ${esc(devLabel(id))} (or the admin) can log this reading.</div>`;
+  el.innerHTML = `<div class="row"><select id="anDev">${ids.map(i => `<option value="${esc(i)}" ${i === id ? 'selected' : ''}>${esc(devLabel(i))} · ${esc(L.timeAgo(st.live[i].ts))}</option>`).join('')}</select>
+      <span class="small">${logged ? 'Saved to history' : 'Analysis only · not saved'}</span></div>
+    <div class="card" style="border-left:5px solid ${logged ? 'var(--good)' : 'var(--acc)'}"><h3>Analyse and Log</h3>${act}</div>
+    ${panelHTML(s, true)}`;
+  const on = (sel, f) => { const e = el.querySelector(sel); if (e) e.onclick = f; };
+  $('#anDev').onchange = e => { st.anDev = e.target.value; renderAnalyse(); };
+  on('#anSign', e => { e.preventDefault(); signIn(); });
+  on('#anMap', () => { pickDevice(id); st.selected = (st.allSpots.find(sp => sp.items.some(x => x.device === m.device && x.ts === m.ts)) || {}).id || null; setView('map'); });
+  on('#anLog', async () => {
+    const msg = t => { const e = el.querySelector('#anMsg'); if (e) e.textContent = t; };
+    st.logBusy = true; renderAnalyse();
+    try { await account.logReading({ ...m, mode: m.mode || st.mode }, m.phLocal ? m.ph : null, st.user); st.logBusy = false; renderAnalyse(); }
+    catch (e) { st.logBusy = false; renderAnalyse(); const e2 = el.querySelector('#anMsg'); if (e2) e2.textContent = 'Could not log: ' + e.message; }
+  });
+  on('#lphSave', () => {
+    const v = parseFloat(el.querySelector('#lphIn').value), mm = el.querySelector('#lphMsg');
+    if (!isFinite(v) || v < 0 || v > 14) { mm.textContent = 'Type a pH between 0 and 14.'; return; }
+    st.livePh[id] = { ts: st.live[id].ts, v: Math.round(v * 100) / 100 }; renderAnalyse();
+  });
+  on('#lphDel', () => { delete st.livePh[id]; renderAnalyse(); });
+  wirePanel(el, s, () => renderAnalyse());
 }
 
 /* ---------------------------------------------------------------- history */
@@ -621,7 +681,8 @@ function render() {
   $('#statusText').textContent = st.status.text;
   $('#banner').innerHTML = bad ? `<div class="banner err">${esc(st.status.text)}</div>` : isDemo ? '<div class="banner">Demo mode: showing sample data, not real measurements.</div>' : '';
   renderAlerts(); // keeps the badge fresh
-  if (st.view === 'map') { drawMap(); renderPanel(); }
+  if (st.view === 'analyse') renderAnalyse();
+  else if (st.view === 'map') { drawMap(); renderPanel(); }
   else if (st.view === 'history') renderHistory();
   else if (st.view === 'compare') renderCompare();
   else if (st.view === 'qr') renderQr();
@@ -652,5 +713,6 @@ connect({
   onMeasurements: list => { st.all = list; recompute(); },
   onDevices: d => { st.devices = d || {}; autoPick(); watchOwnerReqs(); if (st.mode === 'dynamic') startBoat(); recompute(); },
   onSettings: s => { st.settings = s || {}; recompute(); },
+  onLive: o => { st.live = o || {}; if (st.view === 'analyse' && !st.logBusy && !document.activeElement.matches('input,select')) renderAnalyse(); else if (st.view === 'analyse' && !st.logBusy) { /* typing: keep the form as it is */ } },
   onStatus: (text, ok) => { st.status = { text, ok }; render(); },
 });
